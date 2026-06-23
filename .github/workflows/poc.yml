@@ -1,0 +1,117 @@
+name: poc-allowed-account-ids-oidc-bypass
+
+# Live PoC for: aws-actions/configure-aws-credentials@v6.2.0
+# `allowed-account-ids` guardrail is NOT enforced on the OIDC flow.
+#
+# Job 1 (THE BUG): OIDC auth, allowed-account-ids set to an account that does
+#                  NOT own the role -> action SUCCEEDS (it should fail).
+# Job 2 (CONTROL): OIDC auth, allowed-account-ids set to the REAL account
+#                  -> SUCCEEDS (shows the value is well-formed / happy path).
+# Job 3 (CONTRAST, optional): static IAM keys + wrong allowed-account-ids
+#                  -> FAILS as documented (guardrail works for keys, not OIDC).
+#
+# Set these repo Variables/Secrets first (Settings -> Secrets and variables -> Actions):
+#   Variable  AWS_ROLE_ARN       = arn:aws:iam::<YOUR_ACCOUNT_ID>:role/gh-oidc-poc
+#   Variable  REAL_ACCOUNT_ID    = <YOUR_ACCOUNT_ID>            (the account that owns the role)
+#   Variable  WRONG_ACCOUNT_ID   = 999999999999                (any 12-digit id that is NOT yours)
+#   (Job 3 only) Secret AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY of a throwaway IAM user
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # JOB 1 - THE BUG: OIDC + WRONG allowed-account-ids -> action must SUCCEED
+  # ---------------------------------------------------------------------------
+  oidc-wrong-allowlist:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # enables OIDC (sets ACTIONS_ID_TOKEN_REQUEST_TOKEN)
+      contents: read
+    steps:
+      - name: "Configure AWS creds via OIDC with a WRONG allowed-account-ids"
+        id: creds
+        # Pinned to v6.2.0 (immutable SHA) so the analyst can reproduce exactly.
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          # The role lives in REAL_ACCOUNT_ID. We tell the guardrail to only
+          # accept WRONG_ACCOUNT_ID. Per the docs the action MUST fail here.
+          allowed-account-ids: ${{ vars.WRONG_ACCOUNT_ID }}
+
+      - name: "Show that the guardrail was bypassed"
+        env:
+          REAL: ${{ vars.REAL_ACCOUNT_ID }}
+          WRONG: ${{ vars.WRONG_ACCOUNT_ID }}
+          GOT: ${{ steps.creds.outputs.aws-account-id }}
+        run: |
+          echo "allowed-account-ids passed to the action : $WRONG"
+          echo "account-id the action actually resolved  : $GOT"
+          echo "authenticated-arn                        : ${{ steps.creds.outputs.authenticated-arn }}"
+          if [ "$GOT" = "$WRONG" ]; then
+            echo "::error::Resolved account equals the allow-list value; this is not a valid demo. Set WRONG_ACCOUNT_ID to an id you do NOT own."
+            exit 1
+          fi
+          echo ""
+          echo ">>> The configure step did NOT fail even though the resolved"
+          echo ">>> account ($GOT) is NOT in allowed-account-ids ($WRONG)."
+          echo ">>> allowed-account-ids guardrail BYPASSED on the OIDC flow."
+
+      - name: "Prove the exported credentials are live (real STS call)"
+        run: aws sts get-caller-identity
+
+  # ---------------------------------------------------------------------------
+  # JOB 2 - CONTROL: OIDC + CORRECT allowed-account-ids -> SUCCEEDS (happy path)
+  # ---------------------------------------------------------------------------
+  oidc-correct-allowlist:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: "Configure AWS creds via OIDC with the CORRECT allowed-account-ids"
+        id: creds
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.REAL_ACCOUNT_ID }}
+      - name: "Account resolved"
+        run: |
+          echo "Resolved account id: ${{ steps.creds.outputs.aws-account-id }}"
+          echo "(Both jobs 1 and 2 succeed identically -> the allow-list value has no effect on OIDC.)"
+
+  # ---------------------------------------------------------------------------
+  # JOB 3 - CONTRAST (optional): static IAM keys + WRONG allowed-account-ids
+  #         -> action FAILS as documented. Run only if you set the key secrets.
+  #         continue-on-error keeps the overall run green; the failure is the point.
+  # ---------------------------------------------------------------------------
+  iam-keys-wrong-allowlist:
+    runs-on: ubuntu-latest
+    if: ${{ vars.RUN_IAM_CONTRAST == 'true' }}
+    permissions:
+      contents: read
+    steps:
+      - name: "Configure AWS creds via STATIC KEYS with a WRONG allowed-account-ids"
+        id: creds
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b
+        with:
+          aws-region: us-east-1
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          allowed-account-ids: ${{ vars.WRONG_ACCOUNT_ID }}
+      - name: "Confirm the keys path DID fail (guardrail works here)"
+        run: |
+          if [ "${{ steps.creds.outcome }}" = "failure" ]; then
+            echo ">>> As documented: the static-keys flow FAILED on the wrong allow-list."
+            echo ">>> Same input, OIDC flow (job 1) did NOT fail -> the inconsistency is the bug."
+          else
+            echo "::warning::Expected the keys flow to fail; it did not. Check inputs."
+          fi

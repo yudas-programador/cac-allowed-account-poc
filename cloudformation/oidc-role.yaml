@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Minimal GitHub Actions OIDC setup for the configure-aws-credentials
+  allowed-account-ids PoC. Creates (1) the GitHub OIDC identity provider and
+  (2) an IAM role assumable from one specific repo. The role has NO permission
+  policies attached: it can only be assumed and call sts:GetCallerIdentity
+  (always allowed). Nothing in your account can be touched with it.
+
+Parameters:
+  GitHubOrg:
+    Type: String
+    Description: GitHub org/user that owns the PoC repo (e.g. yud4s)
+  RepoName:
+    Type: String
+    Description: PoC repo name (e.g. cac-allowed-account-poc)
+  RoleName:
+    Type: String
+    Default: gh-oidc-poc
+
+Resources:
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      # Thumbprint is no longer used by AWS for this well-known provider, but
+      # CloudFormation still requires the field. This is GitHub's known value.
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+
+  PoCRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubOrg}/${RepoName}:*'
+      # No Policies / ManagedPolicyArns on purpose: least privilege.
+
+Outputs:
+  RoleArn:
+    Description: Put this in the repo variable AWS_ROLE_ARN
+    Value: !GetAtt PoCRole.Arn
+  AccountId:
+    Description: Put this in the repo variable REAL_ACCOUNT_ID
+    Value: !Ref AWS::AccountId
